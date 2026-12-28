@@ -1265,6 +1265,28 @@ async function executeForwardAssignment(
   }
 }
 
+/**
+ * ซิงค์สรุปผลการเกษียณ/อนุมัติ/ส่งกลับของ ผอ. กลับเข้าห้องเสนอหนังสือ (Proposal Group)
+ * ทำงานเฉพาะเมื่อตั้งค่า proposalId ไว้ และห้องที่ ผอ. กดสั่งการไม่ใช่ห้องเสนอหนังสืออยู่แล้ว (ป้องกันส่งซ้ำ)
+ */
+async function syncSummaryToProposalGroup(
+  botToken: string,
+  settings: any,
+  originChatId: number,
+  summaryHtml: string
+) {
+  try {
+    const rawGroupId = String(settings?.telegram_group_id || '');
+    const proposalGroupIdStr = rawGroupId.split('|')[1]?.trim() || '';
+    if (!proposalGroupIdStr) return;
+    const proposalChatId = parseInt(proposalGroupIdStr, 10);
+    if (isNaN(proposalChatId) || proposalChatId === originChatId) return;
+    await sendTelegramMessage(botToken, proposalChatId, summaryHtml);
+  } catch (err) {
+    console.warn('[TELEGRAM WEBHOOK] syncSummaryToProposalGroup failed:', err);
+  }
+}
+
 async function executeDocAssignment(
   docId: string,
   teacherId: string,
@@ -1409,6 +1431,25 @@ async function executeDocAssignment(
 
     const teacherName = `${teacher.prefix || ''}${teacher.first_name} ${teacher.last_name}`;
     await sendTelegramMessage(botToken, chatId, `✅ ทำการเกษียณสั่งการหนังสือเรื่อง "${escapeHtml(doc.subject)}" และมอบหมายงานให้คุณครู <b>${escapeHtml(teacherName)}</b> เรียบร้อยแล้วค่ะ 🌸`);
+
+    // ซิงค์สรุปผลเกษียณสั่งการกลับเข้าห้องเสนอหนังสือ (ยกเว้นกรณี Silent QA Flow: หนังสือ waiting_proposal ที่แอดมินทดสอบเอง)
+    const isSilentQaAdmin =
+      doc.status === 'waiting_proposal' &&
+      profile?.role === 'admin' &&
+      profile?.extra_permissions?.acting_director !== true &&
+      settings?.acting_director_profile_id !== profile?.id;
+    if (!isSilentQaAdmin) {
+      const docNumText = doc.doc_number ? `<code>${escapeHtml(doc.doc_number)}</code>` : '-';
+      const docLinkLine = finalFileUrl ? `\n📄 <a href="${finalFileUrl}">เปิดดูเอกสารที่ประทับตราแล้ว</a>` : '';
+      const proposalSyncMsg =
+        `✅ <b>[เกษียณสั่งการแล้ว]</b>\n` +
+        `• <b>เลขรับ:</b> ${docNumText}\n` +
+        `• <b>เรื่อง:</b> ${escapeHtml(doc.subject || '-')}\n` +
+        `• <b>ผู้สั่งการ:</b> ${escapeHtml(resolvedSigner.name || profile?.display_name || 'ผู้อำนวยการ')}\n` +
+        `• <b>มอบหมาย:</b> <b>${escapeHtml(teacherName)}</b>\n` +
+        `• <b>คำสั่งการ:</b> ${escapeHtml(instruction)}${docLinkLine}`;
+      await syncSummaryToProposalGroup(botToken, settings, chatId, proposalSyncMsg);
+    }
 
     // สกัด attachment_urls ของหนังสือรับ (สิ่งที่ส่งมาด้วย)
     const rawAttachments = doc.attachment_urls;
@@ -1878,6 +1919,9 @@ async function handleProcurementCallback(
 
     await sendTelegramMessage(botToken, callbackChatId, confirmMsg);
 
+    // ซิงค์สรุปผลอนุมัติจัดซื้อจัดจ้างกลับห้องเสนอหนังสือ (หาก ผอ. กดจากแชทส่วนตัว)
+    await syncSummaryToProposalGroup(botToken, settings, callbackChatId, confirmMsg);
+
     // แจ้งเตือนไปยังกลุ่มส่วนกลาง
     const targetCentralId = parseInt(centralChatId, 10);
     if (!isNaN(targetCentralId) && targetCentralId !== callbackChatId) {
@@ -1960,6 +2004,7 @@ async function handleProcurementCallback(
     rejMsg += `<i>กรุณาติดต่อเจ้าหน้าที่พัสดุเพื่อตรวจสอบและปรับปรุงเอกสารในระบบ EPCM ค่ะ</i>`;
 
     await sendTelegramMessage(botToken, callbackChatId, rejMsg);
+    await syncSummaryToProposalGroup(botToken, settings, callbackChatId, rejMsg);
     return;
   }
 }
@@ -3134,7 +3179,16 @@ export default async function handler(req: any, res: any) {
           await editTelegramMessageMarkup(botToken, callbackChatId, callbackQuery.message.message_id, approvedMarkup);
 
           // แจ้งข้อความยืนยันหา ผอ.
-          await sendTelegramMessage(botToken, callbackChatId, `✅ ทำการอนุมัติและลงนามอิเล็กทรอนิกส์ใน${nameString} เรื่อง <b>"${doc.subject}"</b> เรียบร้อยแล้วค่ะ 🌸`);
+          await sendTelegramMessage(botToken, callbackChatId, `✅ ทำการอนุมัติและลงนามอิเล็กทรอนิกส์ใน${nameString} เรื่อง <b>"${escapeHtml(doc.subject)}"</b> เรียบร้อยแล้วค่ะ 🌸`);
+
+          // ซิงค์สรุปผลการอนุมัติกลับเข้าห้องเสนอหนังสือ (หาก ผอ. กดจากแชทส่วนตัว)
+          const approvedNumLine = finalNumber ? `\n• <b>เลขทะเบียน:</b> <code>${escapeHtml(finalNumber)}</code>` : '';
+          const approvedLinkLine = doc.file_url ? `\n📄 <a href="${doc.file_url}">เปิดดูเอกสาร</a>` : '';
+          const proposalApproveMsg =
+            `✅ <b>[อนุมัติลงนามแล้ว] ${escapeHtml(nameString)}</b>${approvedNumLine}\n` +
+            `• <b>เรื่อง:</b> ${escapeHtml(doc.subject || '-')}\n` +
+            `• <b>ผู้อนุมัติ:</b> ${escapeHtml(profileLinked?.display_name || 'ผู้อำนวยการ')}${approvedLinkLine}`;
+          await syncSummaryToProposalGroup(botToken, settings, callbackChatId, proposalApproveMsg);
 
           // 3. แจ้งเตือนครูผู้สร้าง/ผู้เสนอ
           if (doc.created_by) {
@@ -3979,6 +4033,14 @@ export default async function handler(req: any, res: any) {
           chatId,
           `✅ ทำการปฏิเสธ/ส่งแก้ไข ${nameString} เรื่อง <b>"${escapeHtml(doc.subject)}"</b> และส่งเหตุผลคืนคุณครูผู้ร่างเรียบร้อยแล้วค่ะ 🌸`
         );
+
+        // ซิงค์สรุปการส่งกลับแก้ไขกลับเข้าห้องเสนอหนังสือ (หาก ผอ. ส่งจากแชทส่วนตัว)
+        const proposalRejectMsg =
+          `↩️ <b>[ส่งกลับแก้ไข] ${escapeHtml(nameString)}</b>\n` +
+          `• <b>เรื่อง:</b> ${escapeHtml(doc.subject || '-')}\n` +
+          `• <b>ผู้พิจารณา:</b> ${escapeHtml(profileLinked?.display_name || 'ผู้อำนวยการ')}\n` +
+          `• <b>เหตุผล/ข้อแนะนำ:</b> "${escapeHtml(rawText)}"`;
+        await syncSummaryToProposalGroup(botToken, settings, chatId, proposalRejectMsg);
 
         // 3. แจ้งเตือนครูผู้ร่าง
         if (doc.created_by) {
