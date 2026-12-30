@@ -35,6 +35,10 @@ BASE_OFFICE_URL = "https://office.phatthalung2.go.th/2569/"
 HOME_OFFICE_URL = f"{BASE_OFFICE_URL}index.php"
 DETECTED_CATEGORY = "20"
 DETECTED_CATEGORY_CONFIRMED = False
+OFFICE_USERNAME_CFG = ""
+OFFICE_PASSWORD_CFG = ""
+OFFICE_CATEGORY_CFG = ""
+_LAST_LOGIN_ALERT_TS = 0.0
 TARGET_MODULES = [
     {"mod": "tkk4", "label": "หนังสือราชการเขต"},
     {"mod": "tkk8", "label": "ข่าวสาร/หนังสือเวียนเขต"},
@@ -88,6 +92,9 @@ def load_supabase_config(custom_env_file: Optional[str] = None) -> Dict[str, str
     anon_key = os.getenv("VITE_SUPABASE_ANON_KEY") or os.getenv("SUPABASE_ANON_KEY") or ""
     gas_url = os.getenv("VITE_GAS_URL") or os.getenv("GAS_URL") or ""
     allowed_env_chats = os.getenv("ALLOWED_TELEGRAM_CHATS") or ""
+    office_user = os.getenv("OFFICE_USERNAME") or ""
+    office_pass = os.getenv("OFFICE_PASSWORD") or ""
+    office_category = os.getenv("OFFICE_CATEGORY") or ""
 
     if custom_env_file:
         env_files = [str(Path(custom_env_file) if Path(custom_env_file).is_absolute() else (PROJECT_ROOT / custom_env_file))]
@@ -128,6 +135,20 @@ def load_supabase_config(custom_env_file: Optional[str] = None) -> Dict[str, str
             m_ac = re.search(r"^ALLOWED_TELEGRAM_CHATS\s*=\s*([^\r\n]+)", text, re.M)
             if m_ac:
                 allowed_env_chats = m_ac.group(1).strip().strip('"').strip("'")
+        if not office_user:
+            m_ou = re.search(r"^OFFICE_USERNAME\s*=\s*([^\r\n]+)", text, re.M)
+            if m_ou:
+                office_user = m_ou.group(1).strip().strip('"').strip("'")
+        if not office_pass:
+            m_op = re.search(r"^OFFICE_PASSWORD\s*=\s*([^\r\n]+)", text, re.M)
+            if m_op:
+                office_pass = m_op.group(1).strip().strip('"').strip("'")
+        if not office_category:
+            m_oc = re.search(r"^OFFICE_CATEGORY\s*=\s*([^\r\n]+)", text, re.M)
+            if m_oc:
+                val_oc = m_oc.group(1).strip().strip('"').strip("'")
+                if val_oc.isdigit():
+                    office_category = val_oc
         if not service_key:
             m_srv = re.search(r"^SUPABASE_SERVICE_ROLE_KEY\s*=\s*([^\r\n]+)", text, re.M)
             if m_srv:
@@ -151,7 +172,15 @@ def load_supabase_config(custom_env_file: Optional[str] = None) -> Dict[str, str
         service_key = ""
 
     sb_key = service_key or anon_key
-    return {"url": sb_url.rstrip("/"), "key": sb_key, "gas_url": gas_url, "allowed_env_chats": allowed_env_chats}
+    return {
+        "url": sb_url.rstrip("/"),
+        "key": sb_key,
+        "gas_url": gas_url,
+        "allowed_env_chats": allowed_env_chats,
+        "office_user": office_user,
+        "office_pass": office_pass,
+        "office_category": office_category,
+    }
 
 
 # ─── Supabase REST Helper ───────────────────────────────────────────────
@@ -215,26 +244,47 @@ def ensure_chrome_running() -> None:
     raise RuntimeError("ไม่สามารถเชื่อมต่อ Chrome CDP Port 9223 ได้")
 
 
-def ensure_logged_in(page, office_user: str = "", office_pass: str = "") -> None:
-    page.goto(HOME_OFFICE_URL, wait_until="domcontentloaded", timeout=45000)
-    page.wait_for_timeout(800)
-    body_text = page.inner_text("body")
-    if "แฟ้มหนังสือราชการ" in body_text or "เข้าใหม่" in body_text:
-        return
-    if not office_user or not office_pass:
-        raise RuntimeError("Session เว็บเขตหมดอายุ และไม่ได้ระบุ OFFICE_USERNAME / OFFICE_PASSWORD")
+def _is_login_html(html_text: str) -> bool:
+    return bool(
+        re.search(r'<input[^>]*type=["\']?password["\']?', html_text, re.I)
+        or re.search(r'action=["\'][^"\']*file=login', html_text, re.I)
+    )
 
-    log.info("กำลังเข้าสู่ระบบ My Office เขต 2 อัตโนมัติ (Headless)...")
+
+def _is_login_page(page) -> bool:
+    """ตรวจหน้าล็อกอิน My Office V9 จาก DOM/HTML (input[type=password] / form file=login) ป้องกันพลาดเมื่อปุ่มเป็น <input value='เข้าสู่ระบบ'>"""
+    try:
+        if page.locator('input[type="password"]').count() > 0:
+            return True
+        if page.locator('form[action*="file=login"]').count() > 0:
+            return True
+        return _is_login_html(page.content())
+    except Exception:
+        return False
+
+
+def ensure_logged_in(page, office_user: str = "", office_pass: str = "", goto_home: bool = True) -> None:
+    if goto_home:
+        page.goto(HOME_OFFICE_URL, wait_until="domcontentloaded", timeout=45000)
+        page.wait_for_timeout(800)
+    if not _is_login_page(page):
+        return
+
+    user = (office_user or OFFICE_USERNAME_CFG or "").strip()
+    pw = (office_pass or OFFICE_PASSWORD_CFG or "").strip()
+    if not user or not pw:
+        raise RuntimeError("🔐 Session เว็บเขตหมดอายุ กรุณาล็อกอินในหน้าต่าง Chrome (My Office เขต 2) อีกครั้ง")
+
+    log.info("ตรวจพบ Session เว็บเขตหมดอายุ กำลังเข้าสู่ระบบ My Office เขต 2 อัตโนมัติ...")
     user_loc = page.locator('input[name*="user"], input[name*="login"], input[type="text"]').first
     pass_loc = page.locator('input[type="password"]').first
-    user_loc.fill(office_user)
-    pass_loc.fill(office_pass)
+    user_loc.fill(user)
+    pass_loc.fill(pw)
     submit_loc = page.locator('button[type="submit"], input[type="submit"]').first
     submit_loc.click()
     page.wait_for_load_state("domcontentloaded", timeout=30000)
     page.wait_for_timeout(1200)
-    body_after = page.inner_text("body")
-    if "เข้าสู่ระบบ" in body_after and "แฟ้มหนังสือราชการ" not in body_after and "เข้าใหม่" not in body_after:
+    if _is_login_page(page):
         raise RuntimeError("เข้าสู่ระบบเว็บเขตอัตโนมัติไม่สำเร็จ (ตรวจสอบรหัสผ่านหรืออาจติด CAPTCHA)")
 
 
@@ -323,6 +373,31 @@ def save_cover_end_page(external_id: str, cover_end_page: int) -> None:
         META_CACHE_PATH.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     except Exception:
         pass
+
+
+def save_cached_category(cat_id: str) -> None:
+    cat_clean = str(cat_id or "").strip()
+    if not cat_clean.isdigit():
+        return
+    try:
+        data = json.loads(META_CACHE_PATH.read_text(encoding="utf-8")) if META_CACHE_PATH.exists() else {}
+        if data.get("__school_category__") != cat_clean:
+            data["__school_category__"] = cat_clean
+            META_CACHE_PATH.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def load_cached_category() -> Optional[str]:
+    try:
+        if META_CACHE_PATH.exists():
+            data = json.loads(META_CACHE_PATH.read_text(encoding="utf-8"))
+            val = str(data.get("__school_category__") or "").strip()
+            if val.isdigit():
+                return val
+    except Exception:
+        pass
+    return None
 
 
 def detect_cover_end_page_from_pdf(pdf_bytes: bytes) -> Optional[int]:
@@ -481,9 +556,13 @@ def normalize_doc_no(val: Any) -> str:
 
 def collect_active_external_ids_on_page(page, mod: str) -> tuple[set[str], bool]:
     """เก็บ external_id ทั้งหมดที่ยังค้างอยู่บนหน้าเว็บเขตของแฟ้ม mod (ไม่จำกัด 10 แถว) พร้อมเช็กการแบ่งหน้า"""
-    body_text = page.inner_text("body")
-    if "เข้าสู่ระบบ" in body_text and "แฟ้มหนังสือราชการ" not in body_text and "เข้าใหม่" not in body_text:
-        raise RuntimeError("Session เว็บเขตหมดอายุ กรุณาล็อกอินในหน้าต่าง Chrome (My Office เขต 2) อีกครั้ง")
+    if _is_login_page(page):
+        ensure_logged_in(page, goto_home=False)
+        if DETECTED_CATEGORY_CONFIRMED and DETECTED_CATEGORY:
+            page.goto(f"{BASE_OFFICE_URL}index.php?name={mod}&category={DETECTED_CATEGORY}", wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(500)
+        if _is_login_page(page):
+            raise RuntimeError("🔐 Session เว็บเขตหมดอายุ กรุณาล็อกอินในหน้าต่าง Chrome (My Office เขต 2) อีกครั้ง")
 
     data = page.evaluate(
         """(mod) => {
@@ -552,9 +631,12 @@ def detect_school_category_and_pending(page) -> tuple[str, set[str]]:
     page.goto(HOME_OFFICE_URL, wait_until="domcontentloaded", timeout=45000)
     page.wait_for_timeout(500)
 
-    body_text = page.inner_text("body")
-    if "เข้าสู่ระบบ" in body_text and "แฟ้มหนังสือราชการ" not in body_text and "หนังสือรอดำเนินการ" not in body_text:
-        raise RuntimeError("Session เว็บเขตหมดอายุ กรุณาล็อกอินในหน้าต่าง Chrome (My Office เขต 2) อีกครั้ง")
+    if _is_login_page(page):
+        ensure_logged_in(page, goto_home=False)
+        page.goto(HOME_OFFICE_URL, wait_until="domcontentloaded", timeout=45000)
+        page.wait_for_timeout(500)
+        if _is_login_page(page):
+            raise RuntimeError("🔐 Session เว็บเขตหมดอายุ กรุณาล็อกอินในหน้าต่าง Chrome (My Office เขต 2) อีกครั้ง")
 
     info = page.evaluate(
         """() => {
@@ -563,7 +645,6 @@ def detect_school_category_and_pending(page) -> tuple[str, set[str]]:
             const links = Array.from(document.querySelectorAll('a[href*="category="]'));
             for (const a of links) {
                 const href = a.getAttribute('href') || '';
-                const txt = (a.innerText || '').trim();
                 const m = href.match(/category=(\\d+)/);
                 if (m && !cat) cat = m[1];
                 if (href.includes('name=tkk4') && !href.includes('file=')) pendingMods.push('tkk4');
@@ -573,9 +654,18 @@ def detect_school_category_and_pending(page) -> tuple[str, set[str]]:
             return { cat, pendingMods: Array.from(new Set(pendingMods)) };
         }"""
     )
-    if info.get("cat"):
-        DETECTED_CATEGORY = str(info["cat"])
+    cat_found = str(info.get("cat") or "").strip()
+    if not cat_found:
+        m_html = re.search(r"category=(\d+)", page.content(), re.I)
+        if m_html:
+            cat_found = m_html.group(1)
+    if not cat_found:
+        cat_found = (OFFICE_CATEGORY_CFG or load_cached_category() or "").strip()
+
+    if cat_found:
+        DETECTED_CATEGORY = cat_found
         DETECTED_CATEGORY_CONFIRMED = True
+        save_cached_category(DETECTED_CATEGORY)
     return DETECTED_CATEGORY, set(info.get("pendingMods") or [])
 
 
@@ -807,13 +897,6 @@ class _ArchiveFormParser(HTMLParser):
             self._current = None
 
 
-def _is_login_html(html_text: str) -> bool:
-    return bool(
-        re.search(r'<input[^>]*type=["\']?password["\']?', html_text, re.I)
-        or re.search(r'action=["\'][^"\']*file=login', html_text, re.I)
-    )
-
-
 def _find_archive_form(html_text: str, mod: str, doc_id: str) -> tuple[Optional[Dict[str, Any]], int]:
     parser = _ArchiveFormParser()
     parser.feed(html_text)
@@ -831,11 +914,13 @@ def _detect_category_via_http(sess: requests.Session) -> Optional[str]:
     r = sess.get(HOME_OFFICE_URL, verify=False, timeout=20)
     r.raise_for_status()
     if _is_login_html(r.text):
-        raise RuntimeError("Session เว็บเขตหมดอายุ กรุณาล็อกอินในหน้าต่าง Chrome (My Office เขต 2) อีกครั้ง")
+        raise RuntimeError("🔐 Session เว็บเขตหมดอายุ กรุณาล็อกอินในหน้าต่าง Chrome (My Office เขต 2) อีกครั้ง")
     m = re.search(r"category=(\d+)", r.text, re.I)
-    if m:
-        DETECTED_CATEGORY = m.group(1)
+    cat_found = m.group(1) if m else (OFFICE_CATEGORY_CFG or load_cached_category() or "").strip()
+    if cat_found:
+        DETECTED_CATEGORY = cat_found
         DETECTED_CATEGORY_CONFIRMED = True
+        save_cached_category(DETECTED_CATEGORY)
         return DETECTED_CATEGORY
     return None
 
@@ -1587,6 +1672,7 @@ def is_primary_alive(sb: SupabaseRest, max_age_sec: int = 300) -> bool:
 # ─── Entrypoint ─────────────────────────────────────────────────────────
 def main():
     global CDP_PORT, CDP_URL, USER_DATA_DIR, META_CACHE_PATH
+    global OFFICE_USERNAME_CFG, OFFICE_PASSWORD_CFG, OFFICE_CATEGORY_CFG, _LAST_LOGIN_ALERT_TS
     parser = argparse.ArgumentParser(description="District Watcher (Multi-School)")
     parser.add_argument("--once", action="store_true", help="เช็ก 1 รอบแล้วจบ")
     parser.add_argument("--headless", action="store_true", help="รัน Headless Chromium + Auto-Login (สำหรับ Cloud Backup)")
@@ -1606,6 +1692,9 @@ def main():
         META_CACHE_PATH = PROJECT_ROOT / "scripts" / f"district_meta_cache_{CDP_PORT}.json"
 
     cfg = load_supabase_config(args.env_file or None)
+    OFFICE_USERNAME_CFG = (args.office_user or cfg.get("office_user") or "").strip()
+    OFFICE_PASSWORD_CFG = (args.office_pass or cfg.get("office_pass") or "").strip()
+    OFFICE_CATEGORY_CFG = (cfg.get("office_category") or "").strip()
     if not cfg["url"] or not cfg["key"]:
         log.error("[%s] ไม่พบ SUPABASE_URL หรือ Key ใน .env*", args.school_name)
         sys.exit(1)
@@ -1622,7 +1711,7 @@ def main():
     HEARTBEAT_INTERVAL_SEC = 60   # 1 นาที
 
     with sync_playwright() as p:
-        browser, context, page = get_active_page(p, headless=args.headless, office_user=args.office_user, office_pass=args.office_pass)
+        browser, context, page = get_active_page(p, headless=args.headless, office_user=OFFICE_USERNAME_CFG, office_pass=OFFICE_PASSWORD_CFG)
         try:
             if args.once:
                 if not args.headless:
@@ -1642,12 +1731,31 @@ def main():
                     if now - last_auto_sync >= AUTO_SYNC_INTERVAL_SEC:
                         sync_district_docs(sb, context, page, force_notify=False)
                         last_auto_sync = now
+                        _LAST_LOGIN_ALERT_TS = 0.0
                 except Exception as e:
-                    log.error("Loop warning: %s", e)
-                    try:
-                        browser, context, page = get_active_page(p, headless=args.headless, office_user=args.office_user, office_pass=args.office_pass)
-                    except Exception:
-                        pass
+                    err_str = str(e)
+                    log.error("Loop warning: %s", err_str)
+                    if "Session เว็บเขตหมดอายุ" in err_str:
+                        now_ts = time.time()
+                        last_auto_sync = now_ts
+                        if now_ts - _LAST_LOGIN_ALERT_TS >= 3600:
+                            try:
+                                ctx_alert = fetch_runtime_context(sb)
+                                for cid in ctx_alert.get("allowed_chats") or []:
+                                    send_telegram_message(
+                                        ctx_alert.get("bot_token", ""),
+                                        cid,
+                                        f"🔐 <b>Session เว็บเขตหมดอายุ ({html.escape(args.school_name)})</b>\n"
+                                        "กรุณาล็อกอินในหน้าต่าง Chrome (My Office เขต 2) อีกครั้ง เพื่อให้บอทเช็กหนังสือเข้าอัตโนมัติได้ต่อค่ะ",
+                                    )
+                                _LAST_LOGIN_ALERT_TS = now_ts
+                            except Exception as alert_err:
+                                log.warning("ส่งแจ้งเตือน Session หมดอายุไม่สำเร็จ: %s", alert_err)
+                    else:
+                        try:
+                            browser, context, page = get_active_page(p, headless=args.headless, office_user=OFFICE_USERNAME_CFG, office_pass=OFFICE_PASSWORD_CFG)
+                        except Exception:
+                            pass
                 time.sleep(5)
         finally:
             if args.headless:
