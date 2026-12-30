@@ -131,6 +131,7 @@ export class DocumentNumberingService {
       const { data } = await supabase
         .from(tableName)
         .select('doc_sequence')
+        .eq('doc_year', params.docYear)
         .order('doc_sequence', { ascending: false })
         .limit(1);
 

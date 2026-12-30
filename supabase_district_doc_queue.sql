@@ -20,6 +20,15 @@ CREATE TABLE IF NOT EXISTS public.district_doc_queue (
 
 CREATE INDEX IF NOT EXISTS idx_district_doc_queue_status ON public.district_doc_queue(status);
 
--- บังคับ Explicit GRANT ตาม Rule J ของโปรเจกต์
-ALTER TABLE public.district_doc_queue DISABLE ROW LEVEL SECURITY;
-GRANT ALL ON TABLE public.district_doc_queue TO anon, authenticated, service_role;
+-- บังคับเปิด RLS และ Explicit GRANT ตาม Rule J (service_role bypass RLS โดยอัตโนมัติ)
+ALTER TABLE public.district_doc_queue ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.district_doc_queue FROM anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.district_doc_queue TO authenticated, service_role;
+
+DROP POLICY IF EXISTS "Allow authenticated manage district_doc_queue" ON public.district_doc_queue;
+CREATE POLICY "Allow authenticated manage district_doc_queue"
+  ON public.district_doc_queue
+  FOR ALL
+  TO authenticated
+  USING (auth.uid() IS NOT NULL)
+  WITH CHECK (auth.uid() IS NOT NULL);

@@ -591,7 +591,9 @@ export default function IncomingDocs() {
         .order('doc_sequence', { ascending: false })
         .limit(1);
       
-      const docSeq = (seqData && seqData.length > 0) ? (Number(seqData[0].doc_sequence) + 1) : 1;
+      const { data: setRes } = await supabase.from('settings').select('start_incoming_seq').limit(1).maybeSingle();
+      const startSeq = setRes?.start_incoming_seq || 1;
+      const docSeq = (seqData && seqData.length > 0) ? Math.max(Number(seqData[0].doc_sequence) + 1, startSeq) : startSeq;
       const finalDocNum = formData.doc_number.trim() || docSeq.toString();
 
       const extraData = {

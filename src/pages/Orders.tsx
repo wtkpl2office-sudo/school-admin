@@ -625,7 +625,7 @@ export default function Orders() {
     
     let maxNum = 0;
     docs.forEach(d => {
-      if (!d.doc_year || Number(d.doc_year) === Number(targetYear)) {
+      if (Number(d.doc_year) === Number(targetYear)) {
         if (d.doc_sequence && Number(d.doc_sequence) > maxNum) {
           maxNum = Number(d.doc_sequence);
         } else if (d.order_number && d.order_number !== 'รออนุมัติ') {

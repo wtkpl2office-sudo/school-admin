@@ -282,6 +282,35 @@ async function callGemini(system: string, user: string, apiKeyInput: string): Pr
   return "";
 }
 
+/** คืนค่าปี พ.ศ. ปัจจุบันตามเขตเวลาประเทศไทย (Asia/Bangkok) สำหรับงานสารบรรณ (รีเซ็ต 1 ม.ค. ทุกปี) */
+function getCurrentThaiCalendarYear(date: Date = new Date()): number {
+  try {
+    const y = parseInt(
+      new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Bangkok', year: 'numeric' }).format(date),
+      10
+    );
+    if (!isNaN(y) && y >= 2020) return y + 543;
+  } catch { /* fallback */ }
+  return date.getFullYear() + 543;
+}
+
+/** คืนค่าวันที่ปัจจุบัน YYYY-MM-DD ตามเขตเวลาประเทศไทย (Asia/Bangkok) ป้องกันคลาดเคลื่อนข้ามคืนบน UTC */
+function getTodayBangkokIso(date: Date = new Date()): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Bangkok',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(date);
+    const y = parts.find(p => p.type === 'year')?.value;
+    const m = parts.find(p => p.type === 'month')?.value;
+    const d = parts.find(p => p.type === 'day')?.value;
+    if (y && m && d) return `${y}-${m}-${d}`;
+  } catch { /* fallback */ }
+  return date.toISOString().split('T')[0];
+}
+
 /** คำนวณหาเลขลำดับถัดไปอย่างแม่นยำสำหรับ Telegram Webhook */
 async function getAccurateNextSeqInWebhook(
   supabase: any,
@@ -475,7 +504,7 @@ async function smartFetchContext(message: string, currentYear: string, supabase:
     {
       keys: ['สรุปสารบรรณ', 'สรุปงานสารบรรณ', 'สถิติสารบรรณ', 'รายงานประจำปี', 'สรุปประจำปี', 'งานสารบรรณปีนี้', 'สถิติหนังสือ', 'ภาระงานครู', 'งานครู', 'สรุปงานปี', 'สถิติงาน'],
       fetch: async () => {
-        const year = parseInt(currentYear, 10) || new Date().getFullYear() + 543;
+        const year = getCurrentThaiCalendarYear();
         try {
           const [incRes, memoRes, outRes, ordRes, workloadRes] = await Promise.all([
             supabase.from('incoming_docs').select('id', { count: 'exact', head: true }).or(`doc_year.eq.${year}`),
@@ -3140,8 +3169,9 @@ export default async function handler(req: any, res: any) {
 
           // สำหรับคำสั่งแต่งตั้ง (รันเลขอัตโนมัติ หากยังไม่ได้รับอนุมัติ)
           if (type === 'order' && (finalNumber === 'รออนุมัติ' || !finalNumber)) {
-            const orderDateObj = new Date(doc.order_date || new Date());
-            docYear = orderDateObj.getFullYear() + 543;
+            docYear = doc.order_date
+              ? (new Date(doc.order_date).getFullYear() + 543)
+              : getCurrentThaiCalendarYear();
             
             const { data: seqDocs } = await supabase
               .from('orders')
@@ -4067,7 +4097,8 @@ export default async function handler(req: any, res: any) {
     }
 
     // ── 6. คำสั่งการขอเลขหนังสือ และการรับหนังสือผ่าน Telegram ──
-    const docYearNum = parseInt(currentYear, 10) || (new Date().getFullYear() + 543);
+    // งานสารบรรณต้องใช้ปีปฏิทิน พ.ศ. ปัจจุบันตามเวลาไทย (รีเซ็ต 1 ม.ค. ทุกปี ไม่ผูกกับปีการศึกษา)
+    const docYearNum = getCurrentThaiCalendarYear();
     const textTrimmed = (rawText || '').trim();
 
     // ดึง bot username เพื่อตัด mention ออกอย่างแม่นยำ
@@ -4442,10 +4473,11 @@ export default async function handler(req: any, res: any) {
           return res.status(200).json({ ok: true });
         }
 
-        // ค้นหาหนังสือรับที่ตรงกับ doc_number หรือ doc_sequence
+        // ค้นหาหนังสือรับที่ตรงกับ doc_number หรือ doc_sequence เฉพาะปี พ.ศ. ปัจจุบัน (กันลบข้ามปี)
         const { data: matchedDocs } = await supabase
           .from('incoming_docs')
           .select('id, doc_number, subject, file_url, doc_sequence')
+          .eq('doc_year', docYearNum)
           .or(`doc_number.eq.${targetSeqStr},doc_sequence.eq.${isNaN(targetSeq) ? -1 : targetSeq}`);
 
         if (!matchedDocs || matchedDocs.length === 0) {
@@ -4512,7 +4544,7 @@ export default async function handler(req: any, res: any) {
         }
 
         if (foundMatches.length === 0) {
-          await sendTelegramMessage(botToken, chatId, `❌ ไม่พบรายการจองเลขลำดับที่ <b>${targetSeq}</b> สำหรับปีการศึกษา ${docYearNum} ที่สามารถยกเลิกได้ในระบบค่ะ 🌸`);
+          await sendTelegramMessage(botToken, chatId, `❌ ไม่พบรายการจองเลขลำดับที่ <b>${targetSeq}</b> สำหรับปี พ.ศ. ${docYearNum} ที่สามารถยกเลิกได้ในระบบค่ะ 🌸`);
           return res.status(200).json({ ok: true });
         }
 
@@ -4560,7 +4592,7 @@ export default async function handler(req: any, res: any) {
         const startSeq = settings?.start_memo_seq || 1;
         const nextSeq = await getAccurateNextSeqInWebhook(supabase, 'memos', docYearNum, startSeq);
         const fullNumber = `${nextSeq}/${docYearNum}`;
-        const todayStr = new Date().toISOString().split('T')[0];
+        const todayStr = getTodayBangkokIso();
 
         const { error } = await supabase.from('memos').insert([{
           memo_number: fullNumber,
@@ -4608,7 +4640,7 @@ export default async function handler(req: any, res: any) {
         const nextSeq = await getAccurateNextSeqInWebhook(supabase, 'outgoing_docs', docYearNum, startSeq);
         const prefix = settings?.school_doc_prefix || 'ศธ 04225.016/';
         const fullNumber = `${prefix}${nextSeq}`;
-        const todayStr = new Date().toISOString().split('T')[0];
+        const todayStr = getTodayBangkokIso();
 
         const { error } = await supabase.from('outgoing_docs').insert([{
           doc_number: fullNumber,
@@ -4646,7 +4678,7 @@ export default async function handler(req: any, res: any) {
         const startSeq = settings?.start_order_seq || 1;
         const nextSeq = await getAccurateNextSeqInWebhook(supabase, 'orders', docYearNum, startSeq);
         const fullNumber = `${nextSeq}/${docYearNum}`;
-        const todayStr = new Date().toISOString().split('T')[0];
+        const todayStr = getTodayBangkokIso();
 
         const { error } = await supabase.from('orders').insert([{
           order_number: fullNumber,
@@ -4694,7 +4726,7 @@ export default async function handler(req: any, res: any) {
         const startSeq = settings?.start_incoming_seq || 1;
         const nextSeq = await getAccurateNextSeqInWebhook(supabase, 'incoming_docs', docYearNum, startSeq);
         const fullNumber = `${nextSeq}`;
-        const todayStr = new Date().toISOString().split('T')[0];
+        const todayStr = getTodayBangkokIso();
 
         const { error } = await supabase.from('incoming_docs').insert([{
           doc_number: fullNumber,
@@ -4775,7 +4807,7 @@ export default async function handler(req: any, res: any) {
         }
 
         if (foundMatches.length === 0) {
-          await sendTelegramMessage(botToken, chatId, `❌ ไม่พบรายการจองเลขลำดับที่ <b>${targetSeq}</b> สำหรับปีการศึกษา ${docYearNum} ในระบบค่ะ กรุณาเช็คจาก <code>/เช็คเลขจอง</code> อีกครั้งค่ะ`);
+          await sendTelegramMessage(botToken, chatId, `❌ ไม่พบรายการจองเลขลำดับที่ <b>${targetSeq}</b> สำหรับปี พ.ศ. ${docYearNum} ในระบบค่ะ กรุณาเช็คจาก <code>/เช็คเลขจอง</code> อีกครั้งค่ะ`);
           return res.status(200).json({ ok: true });
         }
 

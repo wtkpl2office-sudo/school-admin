@@ -18,7 +18,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -31,8 +31,46 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # ─── Configuration ──────────────────────────────────────────────────────
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-BASE_OFFICE_URL = "https://office.phatthalung2.go.th/2569/"
-HOME_OFFICE_URL = f"{BASE_OFFICE_URL}index.php"
+THAI_TZ = timezone(timedelta(hours=7))
+OFFICE_ORIGIN = "https://office.phatthalung2.go.th"
+OFFICE_YEAR_CFG = ""
+_ACTIVE_OFFICE_YEAR = ""
+
+
+def now_bkk() -> datetime:
+    """เวลาปัจจุบันตามเขตเวลาประเทศไทย (UTC+7) ใช้ได้ตรงกันทั้ง Windows และ GitHub Actions Linux"""
+    return datetime.now(THAI_TZ)
+
+
+def get_office_year() -> str:
+    """คืนค่าปี พ.ศ. ปัจจุบันของเว็บเขต (รีเซ็ต 1 ม.ค. อัตโนมัติ หรือ override ด้วย OFFICE_YEAR)"""
+    if OFFICE_YEAR_CFG and OFFICE_YEAR_CFG.isdigit():
+        return OFFICE_YEAR_CFG
+    return str(now_bkk().year + 543)
+
+
+def get_base_office_url(year: Optional[str] = None) -> str:
+    yr = str(year).strip() if (year and str(year).strip().isdigit()) else get_office_year()
+    return f"{OFFICE_ORIGIN}/{yr}/"
+
+
+def get_home_office_url(year: Optional[str] = None) -> str:
+    return f"{get_base_office_url(year)}index.php"
+
+
+def _sync_office_year_rollover() -> str:
+    """หากเครื่องรันค้างข้ามปี พ.ศ. ให้รีเซ็ตสถานะยืนยัน category เพื่อตรวจใหม่บนเว็บเขตปีใหม่"""
+    global _ACTIVE_OFFICE_YEAR, DETECTED_CATEGORY_CONFIRMED
+    yr = get_office_year()
+    if _ACTIVE_OFFICE_YEAR and _ACTIVE_OFFICE_YEAR != yr:
+        log.info("ตรวจพบการเปลี่ยนปี พ.ศ. เว็บเขต %s -> %s กำลังรีเซ็ตสถานะ category เพื่อตรวจใหม่", _ACTIVE_OFFICE_YEAR, yr)
+        DETECTED_CATEGORY_CONFIRMED = False
+    _ACTIVE_OFFICE_YEAR = yr
+    return yr
+
+
+BASE_OFFICE_URL = get_base_office_url()
+HOME_OFFICE_URL = get_home_office_url()
 DETECTED_CATEGORY = "20"
 DETECTED_CATEGORY_CONFIRMED = False
 OFFICE_USERNAME_CFG = ""
@@ -95,6 +133,7 @@ def load_supabase_config(custom_env_file: Optional[str] = None) -> Dict[str, str
     office_user = os.getenv("OFFICE_USERNAME") or ""
     office_pass = os.getenv("OFFICE_PASSWORD") or ""
     office_category = os.getenv("OFFICE_CATEGORY") or ""
+    office_year = os.getenv("OFFICE_YEAR") or ""
 
     if custom_env_file:
         env_files = [str(Path(custom_env_file) if Path(custom_env_file).is_absolute() else (PROJECT_ROOT / custom_env_file))]
@@ -149,6 +188,12 @@ def load_supabase_config(custom_env_file: Optional[str] = None) -> Dict[str, str
                 val_oc = m_oc.group(1).strip().strip('"').strip("'")
                 if val_oc.isdigit():
                     office_category = val_oc
+        if not office_year:
+            m_oy = re.search(r"^OFFICE_YEAR\s*=\s*([^\r\n]+)", text, re.M)
+            if m_oy:
+                val_oy = m_oy.group(1).strip().strip('"').strip("'")
+                if val_oy.isdigit():
+                    office_year = val_oy
         if not service_key:
             m_srv = re.search(r"^SUPABASE_SERVICE_ROLE_KEY\s*=\s*([^\r\n]+)", text, re.M)
             if m_srv:
@@ -180,6 +225,7 @@ def load_supabase_config(custom_env_file: Optional[str] = None) -> Dict[str, str
         "office_user": office_user,
         "office_pass": office_pass,
         "office_category": office_category,
+        "office_year": office_year,
     }
 
 
@@ -233,7 +279,7 @@ def ensure_chrome_running() -> None:
         CHROME_PATH,
         f"--remote-debugging-port={CDP_PORT}",
         f"--user-data-dir={USER_DATA_DIR}",
-        HOME_OFFICE_URL,
+        get_home_office_url(),
     ]
     subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(15):
@@ -265,7 +311,7 @@ def _is_login_page(page) -> bool:
 
 def ensure_logged_in(page, office_user: str = "", office_pass: str = "", goto_home: bool = True) -> None:
     if goto_home:
-        page.goto(HOME_OFFICE_URL, wait_until="domcontentloaded", timeout=45000)
+        page.goto(get_home_office_url(), wait_until="domcontentloaded", timeout=45000)
         page.wait_for_timeout(800)
     if not _is_login_page(page):
         return
@@ -375,24 +421,28 @@ def save_cover_end_page(external_id: str, cover_end_page: int) -> None:
         pass
 
 
-def save_cached_category(cat_id: str) -> None:
+def save_cached_category(cat_id: str, office_year: Optional[str] = None) -> None:
     cat_clean = str(cat_id or "").strip()
     if not cat_clean.isdigit():
         return
+    yr = office_year or get_office_year()
     try:
         data = json.loads(META_CACHE_PATH.read_text(encoding="utf-8")) if META_CACHE_PATH.exists() else {}
-        if data.get("__school_category__") != cat_clean:
+        key_yr = f"__school_category_{yr}__"
+        if data.get(key_yr) != cat_clean or data.get("__school_category__") != cat_clean:
+            data[key_yr] = cat_clean
             data["__school_category__"] = cat_clean
             META_CACHE_PATH.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     except Exception:
         pass
 
 
-def load_cached_category() -> Optional[str]:
+def load_cached_category(office_year: Optional[str] = None) -> Optional[str]:
+    yr = office_year or get_office_year()
     try:
         if META_CACHE_PATH.exists():
             data = json.loads(META_CACHE_PATH.read_text(encoding="utf-8"))
-            val = str(data.get("__school_category__") or "").strip()
+            val = str(data.get(f"__school_category_{yr}__") or data.get("__school_category__") or "").strip()
             if val.isdigit():
                 return val
     except Exception:
@@ -519,12 +569,13 @@ def parse_external_id(external_id: str) -> tuple[str, str, str]:
         return parts[0], parts[1], parts[2]
     if len(parts) == 2:
         return "tkk4", parts[0], parts[1]
-    return "tkk4", "2569", parts[-1]
+    return "tkk4", get_office_year(), parts[-1]
 
 
-def fetch_tkk8_popup_links(context, popup_href: str) -> List[Dict[str, str]]:
+def fetch_tkk8_popup_links(context, popup_href: str, office_year: Optional[str] = None) -> List[Dict[str, str]]:
     """ดึงลิงก์ไฟล์แนบจากหน้า popup.php ของแฟ้ม tkk8 โดยไม่รบกวนแท็บหลัก"""
-    full_url = popup_href if popup_href.startswith("http") else f"{BASE_OFFICE_URL}{popup_href.lstrip('/')}"
+    base_url = get_base_office_url(office_year)
+    full_url = popup_href if popup_href.startswith("http") else f"{base_url}{popup_href.lstrip('/')}"
     try:
         cookies = {c["name"]: c["value"] for c in context.cookies()}
         resp = requests.get(full_url.strip(), cookies=cookies, headers={"User-Agent": "Mozilla/5.0"}, verify=False, timeout=15)
@@ -535,7 +586,7 @@ def fetch_tkk8_popup_links(context, popup_href: str) -> List[Dict[str, str]]:
         out = []
         seen = set()
         for idx, h in enumerate(hrefs):
-            u = h if h.startswith("http") else f"{BASE_OFFICE_URL}{h.lstrip('/')}"
+            u = h if h.startswith("http") else f"{base_url}{h.lstrip('/')}"
             if u not in seen:
                 seen.add(u)
                 out.append({"name": "หนังสือนำ" if idx == 0 else f"ไฟล์แนบ_{idx}", "url": u})
@@ -556,16 +607,17 @@ def normalize_doc_no(val: Any) -> str:
 
 def collect_active_external_ids_on_page(page, mod: str) -> tuple[set[str], bool]:
     """เก็บ external_id ทั้งหมดที่ยังค้างอยู่บนหน้าเว็บเขตของแฟ้ม mod (ไม่จำกัด 10 แถว) พร้อมเช็กการแบ่งหน้า"""
+    office_year = get_office_year()
     if _is_login_page(page):
         ensure_logged_in(page, goto_home=False)
         if DETECTED_CATEGORY_CONFIRMED and DETECTED_CATEGORY:
-            page.goto(f"{BASE_OFFICE_URL}index.php?name={mod}&category={DETECTED_CATEGORY}", wait_until="domcontentloaded", timeout=45000)
+            page.goto(f"{get_base_office_url(office_year)}index.php?name={mod}&category={DETECTED_CATEGORY}", wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(500)
         if _is_login_page(page):
             raise RuntimeError("🔐 Session เว็บเขตหมดอายุ กรุณาล็อกอินในหน้าต่าง Chrome (My Office เขต 2) อีกครั้ง")
 
     data = page.evaluate(
-        """(mod) => {
+        """([mod, defaultYear]) => {
             const ids = [];
             const forms = document.querySelectorAll(`form[action*="name=${mod}"][action*="file=comment"]`);
             for (const form of Array.from(forms)) {
@@ -573,7 +625,7 @@ def collect_active_external_ids_on_page(page, mod: str) -> tuple[set[str], bool]
                 const idMatch = action.match(/id=(\\d+)/);
                 if (!idMatch) continue;
                 const yearInput = form.querySelector('input[name="YEAR"]');
-                const yearVal = (yearInput && yearInput.value ? yearInput.value.trim() : '') || '2569';
+                const yearVal = (yearInput && yearInput.value ? yearInput.value.trim() : '') || defaultYear;
                 ids.push(mod === 'tkk4' ? `${yearVal}_${idMatch[1]}` : `${mod}_${yearVal}_${idMatch[1]}`);
             }
             const hasMorePages = Array.from(document.querySelectorAll('a')).some(a => {
@@ -583,7 +635,7 @@ def collect_active_external_ids_on_page(page, mod: str) -> tuple[set[str], bool]
             });
             return { ids, hasMorePages };
         }""",
-        mod,
+        [mod, office_year],
     )
     return set(data.get("ids") or []), bool(data.get("hasMorePages"))
 
@@ -628,12 +680,14 @@ def find_matching_incoming_docs(sb: SupabaseRest, rows: List[Dict[str, Any]]) ->
 def detect_school_category_and_pending(page) -> tuple[str, set[str]]:
     """อ่านหน้าแรก index.php เพื่อตรวจรหัส category ของโรงเรียนและแฟ้มที่มีหนังสือรอดำเนินการจริง"""
     global DETECTED_CATEGORY, DETECTED_CATEGORY_CONFIRMED
-    page.goto(HOME_OFFICE_URL, wait_until="domcontentloaded", timeout=45000)
+    office_year = _sync_office_year_rollover()
+    home_url = get_home_office_url(office_year)
+    page.goto(home_url, wait_until="domcontentloaded", timeout=45000)
     page.wait_for_timeout(500)
 
     if _is_login_page(page):
         ensure_logged_in(page, goto_home=False)
-        page.goto(HOME_OFFICE_URL, wait_until="domcontentloaded", timeout=45000)
+        page.goto(home_url, wait_until="domcontentloaded", timeout=45000)
         page.wait_for_timeout(500)
         if _is_login_page(page):
             raise RuntimeError("🔐 Session เว็บเขตหมดอายุ กรุณาล็อกอินในหน้าต่าง Chrome (My Office เขต 2) อีกครั้ง")
@@ -660,12 +714,12 @@ def detect_school_category_and_pending(page) -> tuple[str, set[str]]:
         if m_html:
             cat_found = m_html.group(1)
     if not cat_found:
-        cat_found = (OFFICE_CATEGORY_CFG or load_cached_category() or "").strip()
+        cat_found = (OFFICE_CATEGORY_CFG or load_cached_category(office_year) or "").strip()
 
     if cat_found:
         DETECTED_CATEGORY = cat_found
         DETECTED_CATEGORY_CONFIRMED = True
-        save_cached_category(DETECTED_CATEGORY)
+        save_cached_category(DETECTED_CATEGORY, office_year)
     return DETECTED_CATEGORY, set(info.get("pendingMods") or [])
 
 
@@ -673,6 +727,8 @@ def scrape_district_docs_with_state(page, context=None) -> tuple[List[Dict[str, 
     all_items: List[Dict[str, Any]] = []
     active_ids_by_mod: Dict[str, set[str]] = {}
     truncated_mods: set[str] = set()
+    office_year = _sync_office_year_rollover()
+    base_url = get_base_office_url(office_year)
     cat_id, pending_mods = detect_school_category_and_pending(page)
 
     for m_cfg in TARGET_MODULES:
@@ -680,7 +736,7 @@ def scrape_district_docs_with_state(page, context=None) -> tuple[List[Dict[str, 
         mod_label = m_cfg["label"]
         if mod not in pending_mods:
             continue
-        mod_url = f"{BASE_OFFICE_URL}index.php?name={mod}&category={cat_id}"
+        mod_url = f"{base_url}index.php?name={mod}&category={cat_id}"
         page.goto(mod_url, wait_until="domcontentloaded", timeout=45000)
         page.wait_for_timeout(600)
 
@@ -691,7 +747,7 @@ def scrape_district_docs_with_state(page, context=None) -> tuple[List[Dict[str, 
 
         if mod == "tkk8":
             items = page.evaluate(
-                """() => {
+                """(defaultYear) => {
                     const out = [];
                     const forms = document.querySelectorAll('form[action*="name=tkk8"][action*="file=comment"]');
                     for (const form of Array.from(forms).slice(0, 10)) {
@@ -702,7 +758,7 @@ def scrape_district_docs_with_state(page, context=None) -> tuple[List[Dict[str, 
                         const action = form.getAttribute('action') || '';
                         const idMatch = action.match(/id=(\\d+)/);
                         const yearInput = form.querySelector('input[name="YEAR"]');
-                        const yearVal = (yearInput && yearInput.value ? yearInput.value.trim() : '') || '2569';
+                        const yearVal = (yearInput && yearInput.value ? yearInput.value.trim() : '') || defaultYear;
                         if (!idMatch) continue;
 
                         const subjectLine = (tds[0].innerText || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim();
@@ -724,11 +780,12 @@ def scrape_district_docs_with_state(page, context=None) -> tuple[List[Dict[str, 
                         });
                     }
                     return out;
-                }"""
+                }""",
+                office_year,
             )
         else:
             items = page.evaluate(
-                """(mod) => {
+                """([mod, defaultYear]) => {
                     const out = [];
                     const forms = document.querySelectorAll(`form[action*="name=${mod}"][action*="file=comment"]`);
                     for (const form of Array.from(forms).slice(0, 10)) {
@@ -739,7 +796,7 @@ def scrape_district_docs_with_state(page, context=None) -> tuple[List[Dict[str, 
                         const action = form.getAttribute('action') || '';
                         const idMatch = action.match(/id=(\\d+)/);
                         const yearInput = form.querySelector('input[name="YEAR"]');
-                        const yearVal = (yearInput && yearInput.value ? yearInput.value.trim() : '') || '2569';
+                        const yearVal = (yearInput && yearInput.value ? yearInput.value.trim() : '') || defaultYear;
                         if (!idMatch) continue;
 
                         const docNumber = (tds[0].innerText || '').replace(/\\u00a0/g, ' ').trim();
@@ -770,7 +827,7 @@ def scrape_district_docs_with_state(page, context=None) -> tuple[List[Dict[str, 
                     }
                     return out;
                 }""",
-                mod,
+                [mod, office_year],
             )
 
         for it in items:
@@ -779,12 +836,12 @@ def scrape_district_docs_with_state(page, context=None) -> tuple[List[Dict[str, 
             popup_href = it.pop("popup_href", "")
             links = it.pop("links", [])
             if mod == "tkk8" and popup_href and context is not None:
-                full_links = fetch_tkk8_popup_links(context, popup_href)
+                full_links = fetch_tkk8_popup_links(context, popup_href, office_year=office_year)
             else:
                 full_links = [
                     {
                         "name": lk["name"] or f"ไฟล์_{idx+1}",
-                        "url": lk["href"] if lk["href"].startswith("http") else f"{BASE_OFFICE_URL}{lk['href'].lstrip('/')}",
+                        "url": lk["href"] if lk["href"].startswith("http") else f"{base_url}{lk['href'].lstrip('/')}",
                     }
                     for idx, lk in enumerate(links)
                 ]
@@ -840,12 +897,14 @@ def reconcile_pending_docs(
 
     if missing_mods and page is not None:
         try:
+            office_year = _sync_office_year_rollover()
             cat_id = DETECTED_CATEGORY
             if not DETECTED_CATEGORY_CONFIRMED:
                 cat_id, _ = detect_school_category_and_pending(page)
             if DETECTED_CATEGORY_CONFIRMED and cat_id:
+                base_url = get_base_office_url(office_year)
                 for mod in missing_mods:
-                    mod_url = f"{BASE_OFFICE_URL}index.php?name={mod}&category={cat_id}"
+                    mod_url = f"{base_url}index.php?name={mod}&category={cat_id}"
                     page.goto(mod_url, wait_until="domcontentloaded", timeout=45000)
                     page.wait_for_timeout(500)
                     active_ids, has_more_pages = collect_active_external_ids_on_page(page, mod)
@@ -909,24 +968,26 @@ def _find_archive_form(html_text: str, mod: str, doc_id: str) -> tuple[Optional[
     return None, len(parser.forms)
 
 
-def _detect_category_via_http(sess: requests.Session) -> Optional[str]:
+def _detect_category_via_http(sess: requests.Session, office_year: Optional[str] = None) -> Optional[str]:
     global DETECTED_CATEGORY, DETECTED_CATEGORY_CONFIRMED
-    r = sess.get(HOME_OFFICE_URL, verify=False, timeout=20)
+    yr = office_year or _sync_office_year_rollover()
+    r = sess.get(get_home_office_url(yr), verify=False, timeout=20)
     r.raise_for_status()
     if _is_login_html(r.text):
         raise RuntimeError("🔐 Session เว็บเขตหมดอายุ กรุณาล็อกอินในหน้าต่าง Chrome (My Office เขต 2) อีกครั้ง")
     m = re.search(r"category=(\d+)", r.text, re.I)
-    cat_found = m.group(1) if m else (OFFICE_CATEGORY_CFG or load_cached_category() or "").strip()
+    cat_found = m.group(1) if m else (OFFICE_CATEGORY_CFG or load_cached_category(yr) or "").strip()
     if cat_found:
         DETECTED_CATEGORY = cat_found
         DETECTED_CATEGORY_CONFIRMED = True
-        save_cached_category(DETECTED_CATEGORY)
+        save_cached_category(DETECTED_CATEGORY, yr)
         return DETECTED_CATEGORY
     return None
 
 
 def click_archive_on_district_web(page, external_id: str, context=None) -> bool:
-    mod, _, doc_id = parse_external_id(external_id)
+    mod, doc_year, doc_id = parse_external_id(external_id)
+    target_year = doc_year if (doc_year and str(doc_year).isdigit()) else get_office_year()
     ctx = context or (page.context if page is not None else None)
     sess = requests.Session()
     sess.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
@@ -936,7 +997,7 @@ def click_archive_on_district_web(page, external_id: str, context=None) -> bool:
 
     if not DETECTED_CATEGORY_CONFIRMED:
         try:
-            _detect_category_via_http(sess)
+            _detect_category_via_http(sess, office_year=target_year)
         except Exception as cat_err:
             log.warning("ตรวจ category ผ่าน HTTP ไม่สำเร็จ: %s", cat_err)
             if page is not None:
@@ -945,7 +1006,7 @@ def click_archive_on_district_web(page, external_id: str, context=None) -> bool:
     if not DETECTED_CATEGORY_CONFIRMED or not DETECTED_CATEGORY:
         raise RuntimeError("ไม่สามารถระบุรหัส category ของโรงเรียนบนเว็บเขตได้")
 
-    mod_url = f"{BASE_OFFICE_URL}index.php?name={mod}&category={DETECTED_CATEGORY}"
+    mod_url = f"{get_base_office_url(target_year)}index.php?name={mod}&category={DETECTED_CATEGORY}"
     # 1) Primary path: HTTP GET -> POST form -> verify gone (fast, immune to Chrome renderer hangs/JS dialogs)
     try:
         r_get = sess.get(mod_url, verify=False, timeout=20)
@@ -1354,9 +1415,10 @@ def process_pending_actions(sb: SupabaseRest, context, page) -> None:
                 )
                 continue
 
-            now_be = datetime.now().year + 543
-            now_date = datetime.now().strftime("%Y-%m-%d")
-            now_time = datetime.now().strftime("%H:%M")
+            now_th = now_bkk()
+            now_be = now_th.year + 543
+            now_date = now_th.strftime("%Y-%m-%d")
+            now_time = now_th.strftime("%H:%M")
 
             # Next doc_sequence for current Buddhist year
             seq_rows = sb.select("incoming_docs", f"select=doc_sequence&doc_year=eq.{now_be}&order=doc_sequence.desc&limit=1")
@@ -1418,7 +1480,7 @@ def process_pending_actions(sb: SupabaseRest, context, page) -> None:
                     "doc_number": str(next_seq),
                     "from_agency": from_agency_val or "สพป.พัทลุง เขต 2",
                     "subject": row.get("subject") or "-",
-                    "doc_date": datetime.now().strftime("%Y-%m-%d"),
+                    "doc_date": now_date,
                     "urgency": "ปกติ",
                     "suggested_assignee_id": row.get("suggested_teacher_id"),
                     "remark": json.dumps(remark_obj, ensure_ascii=False),
@@ -1474,9 +1536,10 @@ def process_pending_actions(sb: SupabaseRest, context, page) -> None:
             raise RuntimeError("ไม่พบข้อมูลหนังสือใน incoming_docs")
         inc = inc_list[0]
 
-        now_be = inc.get("doc_year") or (datetime.now().year + 543)
-        now_date = inc.get("doc_date") or datetime.now().strftime("%Y-%m-%d")
-        now_time = datetime.now().strftime("%H:%M")
+        now_th = now_bkk()
+        now_be = inc.get("doc_year") or (now_th.year + 543)
+        now_date = inc.get("doc_date") or now_th.strftime("%Y-%m-%d")
+        now_time = now_th.strftime("%H:%M")
 
         proposer = ctx_data["profiles_by_chat"].get(str(cid or ""), {})
         proposer_name = proposer.get("display_name") or "นายไพโรจน์ มากแก้ว"
@@ -1672,7 +1735,7 @@ def is_primary_alive(sb: SupabaseRest, max_age_sec: int = 300) -> bool:
 # ─── Entrypoint ─────────────────────────────────────────────────────────
 def main():
     global CDP_PORT, CDP_URL, USER_DATA_DIR, META_CACHE_PATH
-    global OFFICE_USERNAME_CFG, OFFICE_PASSWORD_CFG, OFFICE_CATEGORY_CFG, _LAST_LOGIN_ALERT_TS
+    global OFFICE_USERNAME_CFG, OFFICE_PASSWORD_CFG, OFFICE_CATEGORY_CFG, OFFICE_YEAR_CFG, _LAST_LOGIN_ALERT_TS
     parser = argparse.ArgumentParser(description="District Watcher (Multi-School)")
     parser.add_argument("--once", action="store_true", help="เช็ก 1 รอบแล้วจบ")
     parser.add_argument("--headless", action="store_true", help="รัน Headless Chromium + Auto-Login (สำหรับ Cloud Backup)")
@@ -1695,6 +1758,7 @@ def main():
     OFFICE_USERNAME_CFG = (args.office_user or cfg.get("office_user") or "").strip()
     OFFICE_PASSWORD_CFG = (args.office_pass or cfg.get("office_pass") or "").strip()
     OFFICE_CATEGORY_CFG = (cfg.get("office_category") or "").strip()
+    OFFICE_YEAR_CFG = (cfg.get("office_year") or "").strip()
     if not cfg["url"] or not cfg["key"]:
         log.error("[%s] ไม่พบ SUPABASE_URL หรือ Key ใน .env*", args.school_name)
         sys.exit(1)

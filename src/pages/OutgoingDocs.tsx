@@ -168,27 +168,28 @@ export default function OutgoingDocs() {
 
   const getNextDocNumber = (customDate = formData.doc_date) => {
     const prefix = settings?.school_doc_prefix || 'ศธ 04225.016/';
-    const docDateObj = new Date(customDate);
+    const docDateObj = new Date(customDate || new Date());
     const targetYear = docDateObj.getFullYear() + 543;
+    const startSeq = settings?.start_outgoing_seq || 1;
     
-    const yearDocs = docs.filter(d => d.doc_year === targetYear);
+    const yearDocs = docs.filter(d => Number(d.doc_year) === Number(targetYear));
     if (yearDocs.length === 0) {
-      return `${prefix}1`;
+      return `${prefix}${startSeq}`;
     }
     
     const validDocs = yearDocs.filter(d => d.doc_number && d.doc_number.startsWith(prefix));
     if (validDocs.length === 0) {
-      return `${prefix}1`;
+      return `${prefix}${startSeq}`;
     }
     
     let maxNum = 0;
     validDocs.forEach(d => {
-      if (d.doc_sequence && d.doc_sequence > maxNum) {
-        maxNum = d.doc_sequence;
+      if (d.doc_sequence && Number(d.doc_sequence) > maxNum) {
+        maxNum = Number(d.doc_sequence);
       } else {
         const match = d.doc_number.match(/\/(\d+)/);
         if (match) {
-          const num = parseInt(match[1]);
+          const num = parseInt(match[1], 10);
           if (num > maxNum) {
             maxNum = num;
           }
@@ -196,7 +197,6 @@ export default function OutgoingDocs() {
       }
     });
     
-    const startSeq = settings?.start_outgoing_seq || 1;
     const finalNext = Math.max(maxNum + 1, startSeq);
     return `${prefix}${finalNext}`;
   };
@@ -844,7 +844,8 @@ ${userDetail}
         .order('doc_sequence', { ascending: false })
         .limit(1);
       
-      const docSeq = (seqData && seqData.length > 0) ? (Number(seqData[0].doc_sequence) + 1) : 1;
+      const startSeq = settings?.start_outgoing_seq || 1;
+      const docSeq = (seqData && seqData.length > 0) ? Math.max(Number(seqData[0].doc_sequence) + 1, startSeq) : startSeq;
       const prefix = settings?.school_doc_prefix || 'ศธ 04225.016/';
       const finalDocNumber = formData.doc_number.trim() || `${prefix}${docSeq}`;
 
